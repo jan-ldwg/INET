@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
+#include <stdint.h>
+
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/in.h>
@@ -45,8 +47,52 @@ static __always_inline struct ipv6hdr *parse_ipv6_udp(struct xdp_md *ctx)
     /* BEGIN STUDENT SOLUTION: parse_ipv6_udp */
     /* TODO: Return the IPv6 header if the frame is Ethernet + IPv6 + UDP.
      * Check that all three headers lie before ctx->data_end. */
-    (void)ctx;
-    return NULL;
+
+
+    // get start and end memory address
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+
+    // parse data into ethhdr struct
+    struct ethhdr *eth = data;
+    uint64_t network_header_offset = sizeof(*eth);
+
+    // if ethhdr does not fit into memory region return null
+    if (data + network_header_offset > data_end)
+    {
+        return NULL;
+    }
+
+    // if h_proto (IP protocol) not IPv6 return null
+    uint16_t h_proto = eth->h_proto;
+    if (h_proto != bpf_htons(ETH_P_IPV6))
+    {
+        return NULL;
+    }
+
+    // parse data into ipv6hdr struct
+    struct ipv6hdr *ip_header = data + network_header_offset;
+
+    // if size of memory region smaller than ethhdr+iphdr return null
+    if ((void *)(ip_header + 1) > data_end)
+    {
+        return NULL;
+    }
+    // if payload not UDP return null
+    if (ip_header->nexthdr != IPPROTO_UDP)
+    {
+        return NULL;
+    }
+
+    // parse UDP header and check, if in memory region
+    struct udphdr *udp_header = (void *)(ip_header + 1);
+
+    if ((void *)(udp_header + 1) > data_end)
+    {
+        return NULL;
+    }
+        
+    return ip_header;
     /* END STUDENT SOLUTION: parse_ipv6_udp */
 }
 
@@ -61,9 +107,64 @@ static __always_inline int translate_6to4(struct xdp_md *ctx, __be32 ipv4_src)
     /* BEGIN STUDENT SOLUTION: translate_6to4 */
     /* TODO: Build the IPv4 header from the IPv6 header, remove 20 bytes with
      * bpf_xdp_adjust_head(), and write the Ethernet and IPv4 headers. */
-    (void)ctx;
-    (void)ipv4_src;
-    return -1;
+
+
+    // get start and end memory address
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+
+    // get pointers to eth and ipv6 hdr
+    struct ethhdr *old_eth = data;
+    struct ipv6hdr *ipv6 = (void *)(old_eth + 1);
+    if ((void *)(ipv6 + 1) > data_end)
+        return -1;
+    
+    // copy headers to local variables
+    struct ethhdr eth;
+    __builtin_memcpy(&eth, old_eth, sizeof(eth));
+    // change ethertype
+    eth.h_proto = bpf_htons(ETH_P_IP);
+
+    // copy last 4 bytes of ipv6 dst into local variable
+    __be32 dst;
+    __builtin_memcpy(&dst, &ipv6->daddr.s6_addr[12], sizeof(dst));
+
+    // check if hop limit is reached
+    if(ipv6->hop_limit <= 1)
+        return -1;
+
+    // create ipv4 header
+    struct iphdr ipv4 = {
+        .version = 4,
+        .ihl = 5,
+        .tos = (ipv6->priority << 4) | (ipv6->flow_lbl[0] >> 4),
+        .tot_len = bpf_htons(bpf_ntohs(ipv6->payload_len) + sizeof(struct iphdr)),
+        .id = 0,
+        .frag_off = bpf_htons(IP_DF),
+        .ttl = ipv6->hop_limit - 1,
+        .protocol = ipv6->nexthdr,
+        .check = 0, // will be overwritten later
+        .saddr = ipv4_src,
+        .daddr = dst,
+    };
+
+    // change packet starts to 20 bytes earlier
+    if (bpf_xdp_adjust_head(ctx, HEADER_GROWTH) != 0)
+        return -1;
+
+    // reload pointers and recheck bounds
+    data = (void *)(long)ctx->data;
+    data_end = (void *)(long)ctx->data_end;
+    struct ethhdr *new_eth = data;
+    struct iphdr * new_ipv4 = (void *)(new_eth + 1);
+    if ((void *)(new_ipv4 + 1) > data_end)
+        return -1;
+
+    // copy local variables into ebpf buffer
+    __builtin_memcpy(new_eth, &eth, sizeof(eth));
+    __builtin_memcpy(new_ipv4, &ipv4, sizeof(ipv4));
+
+    return 0;
     /* END STUDENT SOLUTION: translate_6to4 */
 }
 
